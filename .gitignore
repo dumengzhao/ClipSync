@@ -17,6 +17,9 @@ client/app-icon.png
 # Tauri
 **/WixTools/
 **/.cargo/
+# 例外：client 的 cargo 构建配置（debug 符号瘦身）需要提交
+!client/src-tauri/.cargo/
+!client/src-tauri/.cargo/config.toml
 
 # IDE
 .vscode/

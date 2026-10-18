@@ -1,0 +1,4 @@
+# 减小 debug 构建产物体积（项目曾因调试符号膨胀到 30G+）
+# 仅保留行号表，足够 panic 回溯定位；需要完整调试体验时临时去掉此行
+[profile.dev]
+debug = "line-tables-only"
