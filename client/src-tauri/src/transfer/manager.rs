@@ -1279,6 +1279,9 @@ impl ConnectionHub {
                                 use tokio::io::AsyncReadExt;
                                 let mut offset: u64 = 0;
                                 let mut buf = vec![0u8; chunk_size];
+                                // 读取本身失败时已记入 failed，避免下文「发出字节 < 声明」
+                                // 再补报一条重复原因
+                                let mut read_failed = false;
                                 loop {
                                     match file.read(&mut buf).await {
                                         Ok(0) => break,
@@ -1299,15 +1302,44 @@ impl ConnectionHub {
                                                 .await
                                                 .is_err()
                                             {
+                                                // 出站队列关闭 = 对端连接已断。此处无法再发
+                                                // Error / Complete，只能留痕：否则发送任务
+                                                // 静默退出，接收方只剩 60s 空闲超时可用。
+                                                tracing::warn!(
+                                                    "传输 {transfer_id} 分片发送中止：出站队列已关闭，第 {idx} 个文件停在 {offset} 字节"
+                                                );
                                                 return;
                                             }
                                             offset += n as u64;
                                         }
                                         Err(e) => {
+                                            read_failed = true;
                                             tracing::warn!("读文件失败 {}: {e}", path.display());
                                             failed.push((idx, format!("读取中断: {e}")));
                                             break;
                                         }
+                                    }
+                                }
+                                // 读到 EOF 后核对「实际发出的字节」与清单声明值。
+                                // `metadata().len()` 报的是文件系统登记大小，可能大于实际可读
+                                // 内容：文件正被更新程序写入、或位于云同步目录的按需下载占位符
+                                // 时，`read` 会在中途返回 0，分片序列提前结束。若不在此拦下，
+                                // 发送端会照常发 Complete，接收端只能报「大小与声明不符
+                                // （可能被截断）」，把源头问题误算到传输链路上。
+                                if let Some(e) = expect {
+                                    if !read_failed && offset != e.file_size {
+                                        tracing::warn!(
+                                            "文件 {} 只发出 {offset} 字节（清单声明 {} 字节）：源文件可能正在被写入或尚未完整下载",
+                                            path.display(),
+                                            e.file_size
+                                        );
+                                        failed.push((
+                                            idx,
+                                            format!(
+                                                "源文件只能读到 {offset} 字节（声明 {}），可能正在被写入或尚未完整下载",
+                                                e.file_size
+                                            ),
+                                        ));
                                     }
                                 }
                             }
@@ -1807,20 +1839,43 @@ impl ConnectionHub {
                     );
                     continue;
                 }
-                if let Ok(mut file) = tokio::fs::OpenOptions::new()
+                // 落盘失败必须留痕：此前 open / seek / write 全部静默，写不进去只表现为
+                // 最终的「大小与声明不符」，无法区分是发送端少发了还是本机没写成。
+                match tokio::fs::OpenOptions::new()
                     .create(true)
                     .write(true)
                     .truncate(false)
                     .open(path)
                     .await
                 {
-                    let _ = file.seek(std::io::SeekFrom::Start(payload.offset)).await;
-                    if file.write_all(&payload.data).await.is_ok() {
-                        written += payload.data.len() as u64;
-                        if received_seen.insert(path.clone()) {
-                            received.push(path.clone());
+                    Ok(mut file) => {
+                        if let Err(e) = file.seek(std::io::SeekFrom::Start(payload.offset)).await {
+                            tracing::warn!(
+                                "拉取 {tid} 定位落盘文件失败（{} offset={}）：{e}",
+                                path.display(),
+                                payload.offset
+                            );
+                        }
+                        match file.write_all(&payload.data).await {
+                            Ok(()) => {
+                                written += payload.data.len() as u64;
+                                if received_seen.insert(path.clone()) {
+                                    received.push(path.clone());
+                                }
+                            }
+                            Err(e) => tracing::warn!(
+                                "拉取 {tid} 写盘失败（{} offset={} len={}）：{e}",
+                                path.display(),
+                                payload.offset,
+                                payload.data.len()
+                            ),
                         }
                     }
+                    Err(e) => tracing::warn!(
+                        "拉取 {tid} 打开落盘文件失败（{} offset={}）：{e}",
+                        path.display(),
+                        payload.offset
+                    ),
                 }
                 // 节流上报进度：每 ≥5% 或间隔 ≥200ms 至多 emit 一次，避免事件洪峰
                 let pct = (written * 100 / total.max(1)) as u32;

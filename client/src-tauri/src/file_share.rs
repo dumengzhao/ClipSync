@@ -52,7 +52,21 @@ fn build_meta(p: &PathBuf) -> Option<FileMeta> {
         (0u64, String::new())
     } else {
         match sha256_file(p) {
-            Some((size, digest)) => (size, digest),
+            Some((size, digest)) => {
+                // 这里用的是**实际读到的字节数**，而 `meta` 给的是文件系统登记大小。
+                // 两者不一致说明内容读不全（文件正被更新程序写入、或处于云同步的
+                // 按需下载占位状态）。若不比对，登记表会把不完整内容当成完整文件，
+                // 对端静默拿到坏文件 —— 比报错更糟。
+                if size != meta.len() {
+                    tracing::warn!(
+                        "登记跨 LAN 文件：{} 实际只能读到 {size} 字节（登记 {} 字节），可能正在被写入或尚未完整下载，已跳过",
+                        p.display(),
+                        meta.len()
+                    );
+                    return None;
+                }
+                (size, digest)
+            }
             // 读不了（权限/被占用/中途被删）：跳过该文件，返回 None 由调用方忽略
             None => {
                 tracing::warn!("登记跨 LAN 文件失败，读取不到内容：{}", p.display());
