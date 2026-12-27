@@ -99,7 +99,7 @@ struct Node {
     device_id: String,
     name: String,
     lan_group: String,
-    ext_file_ep: String,  // 公网 ip:port
+    ext_file_ep: String,  // 公网 ip:port 或 https://host（原样使用，不补端口）
     platform: String,
     enabled: bool,        // false = 未启用(pending)，true = 已启用(双向信任)
     online: bool,

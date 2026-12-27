@@ -68,6 +68,28 @@ function isHostWithPort(s: string): boolean {
 }
 
 /**
+ * 校验「对外文件地址」：`[http(s)://]主机[:端口]`。
+ *
+ * 地址按输入原样使用：不补端口，无 scheme 时按 http:// 处理。带 `https://` 表示对端前面
+ * 挂了 TLS 反向代理（443 终结后转给 20071）。返回 null 表示合法，否则返回错误文案。
+ */
+function validateExtEp(s: string): string | null {
+  let rest = s;
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(s);
+  if (m) {
+    const scheme = m[1].toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      return '只支持 http:// 或 https:// 前缀';
+    }
+    rest = s.slice(m[0].length);
+  }
+  if (!isHostWithPort(rest)) {
+    return '请输入合法 主机[:端口]（IPv4 或域名），端口 1-65535 可省；HTTPS 反代可写 https://域名';
+  }
+  return null;
+}
+
+/**
  * 拆分服务端地址：把完整 `ws(s)://host:port/ws` 拆成「协议 + 主机:端口」两部分。
  * 兼容用户直接粘贴完整 URL 或省略协议/路径的写法。
  */
@@ -391,7 +413,8 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
   };
   const probeAndSaveExtEp = async () => {
     const v = extEpModal.value.trim();
-    if (!isHostWithPort(v)) {
+    const epErr = validateExtEp(v);
+    if (epErr) {
       setExtEpModal((s) => ({
         ...s,
         probe: {
@@ -399,7 +422,7 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
           device_id: null,
           device_name: null,
           version: null,
-          error: '请输入合法 主机[:端口]（IPv4 或域名），端口 1-65535 可省',
+          error: epErr,
         },
       }));
       return;
@@ -1260,13 +1283,14 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3 className="modal-title">设置对外文件地址</h3>
             <p className="modal-body">
-              输入本机对外可达的 IPv4[:port]（端口可省，默认 {cfg.listen_port}）。
+              输入本机对外可达的地址：IP 或域名，可带端口；不写端口按协议默认端口（http 80 / https 443）。
+              地址按输入原样使用，未写协议时默认 http://。走 HTTPS 反向代理时写完整地址，如 https://clipsync.example.com。
               点击「测试并保存」会向该地址发起连通性探测，收到 ClipSync 响应才会写入配置。
             </p>
             <input
               className="pair-input"
               autoFocus
-              placeholder={`例如 1.2.3.4 或 clipsync.example.com:${cfg.listen_port}`}
+              placeholder={`例如 1.2.3.4:${cfg.listen_port}、clipsync.example.com:${cfg.listen_port} 或 https://clipsync.example.com`}
               value={extEpModal.value}
               onChange={(e) =>
                 setExtEpModal((s) => ({ ...s, value: e.target.value, probe: null }))

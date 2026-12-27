@@ -153,7 +153,7 @@ Rust 工具链由 `rust-toolchain.toml` 自动锁定为 stable（MSRV 1.85）。
 这些都是踩过坑之后定下的，改动时不要绕过：
 - **密钥不进渲染器**：本机 `network_token` 在 `get_config` 里换成哨兵 `__clipsync_token_unchanged__`（`set_config` 见哨兵即保持现值）；「局域网配置复制」返回的是脱敏摘要（`group_id` + 掩码），明文只存 Rust 侧缓存（TTL 300s、取用即消费），由 `apply_lan_server_config(group_id)` 在后端应用。
 - **配置写入走单一入口**：所有「写配置」必须经 `tauri_cmd::apply_config`（校验 → 落盘 → 同步 mDNS/自启/手动地址簿/服务端重连），别另写一份。命令参数（路径/URL/地址）一律视为不可信。
-- **命令参数绑定信任边界**：`install_update` 只认本进程下载记录（路径 + 复算 sha256）；`probe_ext_file_ep` / `ext_file_ep` 只用 `server_conn::ext_file_ep_is_valid` 认可的 `host[:port]` 形态。
+- **命令参数绑定信任边界**：`install_update` 只认本进程下载记录（路径 + 复算 sha256）；`probe_ext_file_ep` / `ext_file_ep` 只用 `server_conn::ext_file_ep_is_valid` 认可的 `[http(s)://]host[:port]` 形态。
 - **载荷必须走背压**：剪贴板内容/文件清单/拉取请求等载荷用 `crate::outbox::send_payload`（满队列等待 + 超时）；只有心跳/通知类控制消息可 `try_send` 丢弃。**广播绝不写 `for … await`**（用 `manager::broadcast_payload` 并发，单个卡死对端才能不拖累其它对端）。
 - **关键信号不用有界队列**：断连走 `Peer.close: Arc<Notify>`，不要用 `try_send(Outgoing::Close)`（队列满即静默失效）。
 - **限速的键用纯 IP**（`IP:port` 每次连接都不同 → 永不累积 → 形同虚设）。

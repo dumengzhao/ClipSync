@@ -284,17 +284,30 @@ const RELAY_QUEUE_CAPACITY: usize = 64;
 /// 心跳周期 25s + 服务端回执，90s ≈ 3 个周期余量，正常链路不会误伤。
 const READ_DEADLINE: Duration = Duration::from_secs(90);
 
-/// 规范化「对外文件地址」（`ext_file_ep`）：省略端口时补默认端口。
+/// 剥离「对外文件地址」的可选 scheme 前缀（仅 `http` / `https`，大小写不敏感）。
 ///
-/// 合法写法是 `IPv4[:port]`（也允许域名），端口可省——但**省略时的含义必须在所有
-/// 使用点一致**。此前 `probe_ext_file_ep`（设置页「测试并保存」）按 `:{listen_port}`
-/// 拼 URL 并据此放行保存，而跨 LAN 拉取直接拼 `http://{ep}` 落到 **80 端口**：
-/// 于是「探测通过才能保存」的地址，保存后拉取必然失败（两个使用点各写一份逻辑导致
-/// 分叉）。抽成一个函数后不可能再分叉。
-/// 校验「对外文件地址」是否是可接受的形式：`host[:port]`，其中 host 为 IPv4/IPv6
-/// 字面量或合法域名，端口 1..=65535。
+/// 返回 `(scheme, rest)`：无前缀时 scheme 为 `None`、rest 即原串。未识别的 scheme
+/// （`ftp://` 之类）不在这里剥离，留给调用方按「残留 `://`」拒绝。
+fn split_ext_file_ep_scheme(ep: &str) -> (Option<&'static str>, &str) {
+    for (prefix, scheme) in [("https://", "https"), ("http://", "http")] {
+        if ep.len() >= prefix.len()
+            && ep.is_char_boundary(prefix.len())
+            && ep[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return (Some(scheme), &ep[prefix.len()..]);
+        }
+    }
+    (None, ep)
+}
+
+/// 校验「对外文件地址」是否是可接受的形式：`[http(s)://]host[:port]`，其中 host 为
+/// IPv4/IPv6 字面量或合法域名，端口 1..=65535。
 ///
-/// 拒绝一切多余成分（scheme / 路径 / 查询 / userinfo / 空白 / 控制字符）：
+/// scheme 仅允许 `http://` / `https://` 且必须写在最前：`https://` 用于对端前面另挂
+/// TLS 反代的场景（443 终结后转给 20071）。未写 scheme 时由 `ext_file_ep_base` 补
+/// `http://`；地址按输入原样使用，不补端口（未写端口按协议默认端口）。
+///
+/// 拒绝一切多余成分（路径 / 查询 / userinfo / 未知 scheme / 空白 / 控制字符）：
 /// 该值会来自**远端**（对端通告、中继下发）并被直接拼成 HTTP 请求地址，
 /// 宽松解析等于让远端选择本机去请求谁（SSRF 面）与请求路径形态。
 pub(crate) fn ext_file_ep_is_valid(ep: &str) -> bool {
@@ -305,7 +318,12 @@ pub(crate) fn ext_file_ep_is_valid(ep: &str) -> bool {
     if ep.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    // scheme / 路径 / 查询 / 片段 / userinfo 一律不允许
+    // 剥掉允许的 scheme 前缀后再校验主机部分；未知 scheme 会因残留 `://` 被拒
+    let (_, ep) = split_ext_file_ep_scheme(ep);
+    if ep.is_empty() {
+        return false;
+    }
+    // 剩余部分不得再含 scheme / 路径 / 查询 / 片段 / userinfo
     if ep.contains("://")
         || ep.contains('/')
         || ep.contains('?')
@@ -349,12 +367,22 @@ pub(crate) fn ext_file_ep_is_valid(ep: &str) -> bool {
     }
 }
 
-pub(crate) fn normalize_ext_file_ep(ep: &str, default_port: u16) -> String {
+/// 由「对外文件地址」构造请求 base URL（不含尾斜杠）：
+/// - 已带 scheme：按该 scheme 使用（scheme 归一为小写）
+/// - 无 scheme：补 `http://`
+///
+/// 地址按输入原样使用，**不补端口**（未写端口即按协议默认端口：http 80 / https 443）。
+/// 设置页探测与跨 LAN 拉取共用，保证两处对同一地址得出同一结论。
+pub(crate) fn ext_file_ep_base(ep: &str) -> String {
     let ep = ep.trim();
-    if ep.is_empty() || ep.contains(':') {
-        return ep.to_string();
+    if ep.is_empty() {
+        return String::new();
     }
-    format!("{ep}:{default_port}")
+    let (scheme, rest) = split_ext_file_ep_scheme(ep);
+    match scheme {
+        Some(s) => format!("{s}://{rest}"),
+        None => format!("http://{ep}"),
+    }
 }
 
 /// 把 reqwest 的发送错误翻译成「哪条地址 + 什么原因 + 该怎么办」。
@@ -362,7 +390,10 @@ pub(crate) fn normalize_ext_file_ep(ep: &str, default_port: u16) -> String {
 /// 用户实测（2026-09-22）界面上只有 reqwest 原文
 /// `error sending request for url (http://203.0.113.7:20071/file/…)`，对排查毫无帮助。
 fn explain_send_err(base: &str, e: &reqwest::Error) -> String {
-    let ep = base.trim_start_matches("http://").trim_end_matches('/');
+    let ep = base
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
     let kind = if e.is_timeout() {
         "连接超时（对方未响应：可能防火墙拦截、设备已不在该地址，或该地址只是运营商出口 IP）"
     } else if e.is_connect() {
@@ -1040,9 +1071,9 @@ impl ServerConn {
             tracing::warn!("创建跨 LAN 接收目录失败（落盘可能失败）: {e}");
         }
         // 候选链：① 内网直连（本机 mDNS 发现表 SRV 真实端口）→ ② 对端 ext_file_ep
-        //   拉取端直接按对端通告的「完整地址（IPv4[:port]）」直连，不读取本机 listen_port
+        //   拉取端直接按对端通告的「完整地址（IPv4[:port] / https://host）」直连，不读取本机 listen_port
         //   ——对端若走内网穿透，代理端口很可能 ≠ 20071，本机端口作兜底会拼错。
-        //   省略端口时补默认端口，规则与设置页探测共用 normalize_ext_file_ep。
+        //   端口不补；无 scheme 时补 http://（见 ext_file_ep_base）。
         let mut routes: Vec<(String, &'static str)> = Vec::new();
         {
             let lan = state
@@ -1063,7 +1094,7 @@ impl ServerConn {
             if raw.is_empty() {
                 String::new()
             } else if ext_file_ep_is_valid(raw) {
-                normalize_ext_file_ep(raw, state.config.lock().listen_port)
+                raw.to_string()
             } else {
                 tracing::warn!(
                     "忽略形态非法的对外文件地址：{}",
@@ -1073,7 +1104,8 @@ impl ServerConn {
             }
         };
         if !ep.is_empty() {
-            let wan = (format!("http://{ep}"), "wan");
+            // 按输入原样使用：无 scheme 补 http://，带 scheme 按该 scheme（不补端口）
+            let wan = (ext_file_ep_base(&ep), "wan");
             // 避免与候选①完全重复（内网可达时不绕外网）
             if !routes.iter().any(|(u, _)| *u == wan.0) {
                 routes.push(wan);
@@ -1485,7 +1517,7 @@ pub(crate) fn infer_lan_group(configured: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_ext_file_ep, pick_lan_ipv4};
+    use super::{ext_file_ep_base, pick_lan_ipv4};
     /// 分组不可信判定：空/格式异常/虚拟网段都算不可信（保守投递），真实私有组才可信。
     #[test]
     fn unreliable_lan_group_detection() {
@@ -1538,29 +1570,54 @@ mod tests {
         );
     }
 
-    /// 省略端口时必须补默认端口：这是「设置页探测通过 → 保存后跨 LAN 拉取可用」
-    /// 不变式的一半（另一半是拉取端用同一个函数）。回归点：拉取端曾直接拼
-    /// `http://{ep}`，无端口 ep 会打到 80 端口，与探测结论矛盾。
+    /// 地址按输入原样使用（不补端口）；无 scheme 时补 `http://`。
     #[test]
-    fn ep_without_port_gets_default() {
+    fn ep_base_keeps_input_verbatim_and_defaults_to_http() {
+        assert_eq!(ext_file_ep_base("192.0.2.10"), "http://192.0.2.10");
         assert_eq!(
-            normalize_ext_file_ep("192.0.2.10", 20071),
-            "192.0.2.10:20071"
+            ext_file_ep_base("192.0.2.10:20071"),
+            "http://192.0.2.10:20071"
         );
         assert_eq!(
-            normalize_ext_file_ep("  relay.example.com  ", 20071),
-            "relay.example.com:20071"
+            ext_file_ep_base("  relay.example.com  "),
+            "http://relay.example.com"
+        );
+        assert_eq!(
+            ext_file_ep_base("relay.example.com:30080"),
+            "http://relay.example.com:30080"
+        );
+        assert_eq!(ext_file_ep_base("1.2.3.4:80"), "http://1.2.3.4:80");
+        // 显式写 http:// 时也不补端口、不重复加前缀
+        assert_eq!(
+            ext_file_ep_base("http://relay.example.com"),
+            "http://relay.example.com"
+        );
+        assert_eq!(
+            ext_file_ep_base("http://relay.example.com:8080"),
+            "http://relay.example.com:8080"
         );
     }
 
-    /// 显式端口（对端走内网穿透时 ≠ 20071）必须原样保留，绝不能被本机端口覆盖。
+    /// 带 scheme 时保留该 scheme（归一为小写）且不补端口。
     #[test]
-    fn ep_with_port_kept_verbatim() {
+    fn ep_base_keeps_scheme_verbatim() {
         assert_eq!(
-            normalize_ext_file_ep("192.0.2.10:30080", 20071),
-            "192.0.2.10:30080"
+            ext_file_ep_base("https://relay.example.com"),
+            "https://relay.example.com"
         );
-        assert_eq!(normalize_ext_file_ep("1.2.3.4:80", 20071), "1.2.3.4:80");
+        assert_eq!(
+            ext_file_ep_base("https://relay.example.com:8443"),
+            "https://relay.example.com:8443"
+        );
+        assert_eq!(
+            ext_file_ep_base("HTTPS://relay.example.com"),
+            "https://relay.example.com"
+        );
+        // IPv6 字面量带方括号：保留方括号与端口
+        assert_eq!(
+            ext_file_ep_base("https://[2001:db8::1]:20071"),
+            "https://[2001:db8::1]:20071"
+        );
     }
 
     /// 严格校验：远端可控的值不允许携带 scheme/路径/userinfo/空白，端口范围也要合法。
@@ -1575,9 +1632,19 @@ mod tests {
         // 裸 IPv6（无方括号）必须拒绝：与 host:port 语法无法区分（rsplit_once(':') 会把
         // "::1" 末段当端口），实现按 host[:port] 解析必然失败。合法形式必须带方括号。
         assert!(!ok("2001:db8::1"));
-        // 非法：scheme / 路径 / userinfo / 空白 / 空host / 端口越界 / 控制字符
+        // 合法 scheme：http:// 与 https://（https 用于反代，大小写不敏感）
+        assert!(ok("https://relay.example.com"));
+        assert!(ok("https://relay.example.com:8443"));
+        assert!(ok("http://192.0.2.10:20071"));
+        assert!(ok("HTTPS://relay.example.com"));
+        assert!(ok("https://[2001:db8::1]:20071"));
+        // 非法：未知 scheme / 路径 / userinfo / 空白 / 空host / 端口越界 / 控制字符
         assert!(!ok(""));
-        assert!(!ok("http://evil.example"));
+        assert!(!ok("ftp://evil.example"));
+        assert!(!ok("https://"));
+        assert!(!ok("http://"));
+        assert!(!ok("https://relay.example.com/file/x"));
+        assert!(!ok("https://user@evil.example"));
         assert!(!ok("192.0.2.10/file/x"));
         assert!(!ok("user@evil.example"));
         assert!(!ok("192.0.2.10:0"));
@@ -1588,10 +1655,10 @@ mod tests {
         assert!(!ok(":20071"));
     }
 
-    /// 空串 = 未配置（跨 LAN 文件不可拉取），保持空串，不能变成 ":20071"。
+    /// 空串 = 未配置（跨 LAN 文件不可拉取），保持空串，不得拼出 `http://`。
     #[test]
     fn empty_ep_stays_empty() {
-        assert_eq!(normalize_ext_file_ep("", 20071), "");
-        assert_eq!(normalize_ext_file_ep("   ", 20071), "");
+        assert_eq!(ext_file_ep_base(""), "");
+        assert_eq!(ext_file_ep_base("   "), "");
     }
 }

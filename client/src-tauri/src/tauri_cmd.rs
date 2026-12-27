@@ -191,7 +191,7 @@ pub fn apply_config(
         let ep = cfg.ext_file_ep.trim();
         if !ep.is_empty() && !crate::server_conn::ext_file_ep_is_valid(ep) {
             return Err(
-                "对外文件地址格式非法：应为 IP 或域名，可选带端口（如 1.2.3.4:20071）".to_string(),
+                "对外文件地址格式非法：应为 IP 或域名，可选带端口（如 1.2.3.4:20071）；走 HTTPS 反代时可加 https:// 前缀（如 https://clipsync.example.com）".to_string(),
             );
         }
         cfg.ext_file_ep = ep.to_string();
@@ -923,12 +923,9 @@ pub struct ProbeResult {
 ///   `{device_id, device_name, version}` 三元组才算通过；
 /// - 不携带任何凭据，探测端收到响应后用对端 device_id 与「本机已配对设备」或
 ///   「本机自身 device_id」做提示性比对（不在此函数内做强制校验，仅展示给用户）；
-/// - 端口可省略（默认 20071 = listen_port）；空 ep 直接报错。
+/// - 地址按输入原样使用（不补端口）；无 scheme 时补 `http://`；空 ep 直接报错。
 #[tauri::command]
-pub async fn probe_ext_file_ep(
-    state: State<'_, AppState>,
-    ep: String,
-) -> Result<ProbeResult, String> {
+pub async fn probe_ext_file_ep(ep: String) -> Result<ProbeResult, String> {
     let ep = ep.trim().to_string();
     if ep.is_empty() {
         return Ok(ProbeResult {
@@ -939,10 +936,23 @@ pub async fn probe_ext_file_ep(
             error: Some("地址为空".to_string()),
         });
     }
-    // 省略端口时补默认端口：与跨 LAN 拉取的选路共用同一函数，
-    // 保证「探测通过 = 保存后拉取可用」（两处曾各写一份逻辑而分叉）。
-    let ep = crate::server_conn::normalize_ext_file_ep(&ep, state.config.lock().listen_port);
-    let url = format!("http://{ep}/clipsync/ping");
+    // 探测前先按与保存同一套规则校验：地址会被拼成请求 URL，宽松放行等于让调用方
+    // 指定任意请求地址（路径/查询/userinfo 等）；前端虽也校验，但命令本身要守住边界。
+    if !crate::server_conn::ext_file_ep_is_valid(&ep) {
+        return Ok(ProbeResult {
+            ok: false,
+            device_id: None,
+            device_name: None,
+            version: None,
+            error: Some("地址格式非法：应为 [http(s)://]IP 或域名[:端口]".to_string()),
+        });
+    }
+    // 与跨 LAN 拉取的选路共用同一函数，保证「探测通过 = 保存后拉取可用」：
+    // 地址按输入原样使用（不补端口），无 scheme 时补 http://。
+    let url = format!(
+        "{}/clipsync/ping",
+        crate::server_conn::ext_file_ep_base(&ep)
+    );
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .connect_timeout(std::time::Duration::from_secs(3))

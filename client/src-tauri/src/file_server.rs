@@ -2,8 +2,9 @@
 //!
 //! 文件 HTTP 端点与 WebSocket 同步服务共用 `listen_port`：由 transfer/manager.rs 的
 //! accept 循环在收到 `GET /file/<hash>` 时分流到本模块的 `handle_file_stream`。
-//! 对端经 `http://<ext_file_ep>:<listen_port>/file/<hash>` 拉取已复制文件字节，
-//! `ext_file_ep` 只是「本机对外可达 IP」的通告（端口恒为 listen_port），不另起服务。
+//! 对端经 `<ext_file_ep>/file/<hash>` 拉取已复制文件字节：`ext_file_ep` 按输入原样使用，
+//! 无 scheme 时补 `http://`（无端口即协议默认端口 http 80 / https 443）；带 `https://`
+//! 表示对端前挂了 TLS 反代（443 终结后转给 listen_port）。`ext_file_ep` 只是通告，本模块不另起服务。
 
 use crate::crypto::aead::{encrypt, NONCE_SIZE};
 use crate::file_share::FileShare;
