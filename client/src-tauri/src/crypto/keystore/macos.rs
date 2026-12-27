@@ -19,21 +19,13 @@ use std::path::PathBuf;
 const FALLBACK_DIR: &str = ".clipsync/keystore";
 
 /// 是否启用系统 Keychain 存储。
+/// `CLIPSYNC_KEYCHAIN=1` 强制启用；否则按构建类型：debug 用本地文件（避免无 GUI
+/// 会话里的 Keychain 授权窗阻塞），release 用 Keychain。
 fn keychain_enabled() -> bool {
-    if std::env::var("CLIPSYNC_KEYCHAIN")
+    std::env::var("CLIPSYNC_KEYCHAIN")
         .map(|v| v == "1")
         .unwrap_or(false)
-    {
-        return true;
-    }
-    #[cfg(debug_assertions)]
-    {
-        false
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        true
-    }
+        || cfg!(not(debug_assertions))
 }
 
 /// 计算回退文件路径：`~/.clipsync/keystore/<service>__<account>`
