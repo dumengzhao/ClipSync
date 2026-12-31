@@ -2333,7 +2333,16 @@ impl ConnectionHub {
                                                 String::new()
                                             }
                                         };
-                                        if req_line.starts_with("GET /clipsync/ping") {
+                                        // 浏览器 / 反代探活：根路径 `GET /`（非 WebSocket 握手）
+                                        // 与 `/clipsync/ping` 返回同一份身份 JSON。
+                                        // 对端 P2P 也用 `ws://host:port`（无路径）连接，握手请求行
+                                        // 同样是 `GET / HTTP/1.1`，只能凭 `Upgrade: websocket` 头区分。
+                                        let is_ws_upgrade = String::from_utf8_lossy(&peek_buf[..n])
+                                            .to_ascii_lowercase()
+                                            .contains("upgrade: websocket");
+                                        if req_line.starts_with("GET /clipsync/ping")
+                                            || (req_line.starts_with("GET / ") && !is_ws_upgrade)
+                                        {
                                             // 对外文件地址连通性探测：返回本机身份 + 版本号。
                                             // 不携带任何密钥/敏感信息（仅供探测端校验
                                             // 「连到的就是 ClipSync、对端确实是配置里那个设备」）。
